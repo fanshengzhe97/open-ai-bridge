@@ -1,0 +1,45 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Python ${{ matrix.python }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.11", "3.12", "3.13", "3.14"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python }}
+      - name: Test the checkout with an empty home
+        run: |
+          export HOME="$(mktemp -d)"
+          ./ai-bridge --version
+          PYTHONPATH=src python3 -B -m unittest discover -s tests -t .
+          test -z "$(ls -A "$HOME")"
+      - name: Verify the installed CLI outside the checkout
+        if: matrix.python == '3.14'
+        run: |
+          python3 -m pip install --no-deps .
+          cd "$RUNNER_TEMP"
+          export HOME="$(mktemp -d)"
+          ai-bridge --version
+          ai-bridge project list

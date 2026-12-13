@@ -1,0 +1,18 @@
+# 独立示例，仅用于 -c 文件路径 project plan、search、expand、doctor 等只读来源操作。
+# 常规使用请在项目根目录运行 project add example --apply，配置保存在源码之外。
+version = 1
+project = "example"
+state_dir = "~/.ai-shared/data"
+roots = ["/work/example"]
+include = []
+
+[homes]
+wsl = "~"
+# windows = "/mnt/c/Users/Example"
+
+# 可选的旧版 Markdown 文档。对新授权建议使用 project documents 和 project attach。
+# [[documents]]
+# provider = "antigravity"
+# host = "wsl"
+# path = ".gemini/antigravity/brain/EXAMPLE-ID/plan.md"
+# require_summary = true
