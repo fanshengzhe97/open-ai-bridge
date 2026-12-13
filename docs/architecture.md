@@ -34,7 +34,7 @@ History search follows a separate path. A local, rebuildable SQLite FTS5 index i
 | WSL, Linux filesystem, Python 3.11–3.14 | Target environment. Tests use isolated client data on Linux. Hook commands use `/usr/bin/python3` even if the CLI uses a virtual environment. |
 | Codex desktop | Main WSL sessions with `.codex/state_5.sqlite` and local rollouts, including verified page chains. Manual handoff tested live. An unknown newer state database can stop reads. |
 | Antigravity desktop | Main WSL chats with `conversation_summaries.db` and `brain/<id>/.system_generated/logs/transcript_full.jsonl`. Home and No Project chats need explicit binding or grants. Manual handoff and prefetch tested live. |
-| Codex prefetch | Simulated `UserPromptSubmit` events pass. Desktop delegation does not establish behavior for a manually submitted prompt. Live paired prefetch is unconfirmed. |
+| Codex prefetch | Verified with a trusted `UserPromptSubmit` hook and a manually submitted prompt in a paired WSL desktop chat. The peer result arrived before the answer without a tool call. Only the preview cursor advanced. Delegated prompts can follow a different event path. |
 | Windows home mounted in WSL | Optional history input with `--windows-home`. A native Windows chat cannot serve as a live WSL binding. |
 | Other systems or storage layouts | No claim of support for macOS, native Windows execution, remote-only logs or other client releases. |
 

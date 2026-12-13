@@ -71,7 +71,7 @@ python3 -IB scripts/hooks.py status
 
 Check the command path, interpreter and client argument before trusting a hook. Codex requires separate client review. Neither installer grants trust. The hook script runs as the local user, with a five-second command timeout. It may execute outside the client sandbox.
 
-Use `[接续]` or `【接续】` at the start of the message. A small set of [Chinese phrases](../scripts/handoff.py) also triggers prefetch. For an English request use `[接续] Review the results.` An unmarked English request can use the skill or explicit CLI. Unbound, ambiguous or oversized requests do not supply a preview. The hook uses the default registry only, even if a shell sets `AI_BRIDGE_HOME`.
+Start the message with the plain text marker `[接续]` or `【接续】`. Omit any enclosing Markdown backticks or quotation marks. A small set of [Chinese phrases](../scripts/handoff.py) also triggers prefetch. For an English request use `[接续] Review the results.` An unmarked English request can use the skill or explicit CLI. Unbound, ambiguous or oversized requests do not supply a preview. The hook uses the default registry only, even if a shell sets `AI_BRIDGE_HOME`.
 
 ## Search past work
 

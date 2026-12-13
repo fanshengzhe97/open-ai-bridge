@@ -73,7 +73,7 @@ A second pull in the same direction with no new answer normally returns `empty`.
 
 After manual handoff works, [install the optional hooks](docs/configuration.md#optional-hooks) to preview one turn before inference. Start a message with the literal marker `[接续]`, for example `[接续] Check the fix and run the tests.` Ordinary prompts do not fetch the peer chat. An explicit preview adds at most 4 KiB of context text. Client history and tool calls can still increase [token usage](docs/performance.md).
 
-Antigravity desktop prefetch has been exercised live. Codex supports the manual path. Its hook passes isolated event tests, but live delivery in a manually submitted, paired desktop chat remains unverified. Keep `resume` available.
+Prefetch was verified in both directions with paired WSL desktop chats. In Codex, a manually submitted prompt received the correct peer answer before inference, with no tool calls. Put the marker first, without surrounding backticks or quotes. Delegated prompts can behave differently. Use `resume` if the preview is missing.
 
 ## Next steps
 

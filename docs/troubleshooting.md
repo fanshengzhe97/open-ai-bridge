@@ -26,10 +26,16 @@ python3 -IB scripts/hooks.py status
 
 1. Verify `/usr/bin/python3 --version` is 3.11 or newer. Hook commands use that exact interpreter. They read the default registry even if a terminal overrides `AI_BRIDGE_HOME`.
 2. `configured` confirms a configuration entry only. Make sure the settings page belongs to the same WSL environment. A Windows-local page can show a different hook list. For Codex, review `UserPromptSubmit` in the matching client. In a WSL CLI session, the [documented `/hooks` command](https://developers.openai.com/codex/hooks/) can show pending review. Inspect the command ending in `scripts/handoff.py codex` before trusting that individual entry. Never edit trust hashes by hand.
-3. Check that a **new** peer question and completed answer exist after binding. Submit `[接续] Report the last result.` manually in the paired recipient chat. A delegated message can follow a different event path. For [Antigravity](https://antigravity.google/docs/hooks/), a repeated invocation of the same prompt is intentionally suppressed.
+3. Check that a **new** peer question and completed answer exist after binding. Submit `[接续] Report the last result.` manually in the paired recipient chat. The first non-whitespace character should be `[` when using this marker. A leading backtick, quote or list bullet prevents the match. A delegated message can follow a different event path. For [Antigravity](https://antigravity.google/docs/hooks/), a repeated invocation of the same prompt is intentionally suppressed.
 4. No preview can also mean the identity, path or final log record could not be verified, or the preview exceeded its byte limit. Use `resume --replay` to inspect the latest result without advancing manual progress. Use `resume` to continue the ordinary queue. Avoid running both on every switch.
 
-A successful simulated event or a trust record does not prove that the desktop client ran the hook or delivered its result to a model.
+To verify delivery, have the peer reply with a fresh random value. In the receiving chat, manually submit the following as plain text without including the value. Check that the answer matches and that the assistant made no tool calls.
+
+```text
+[接续] Return only the latest peer result from this preview. Use no tools. If no preview arrived, reply MISSING.
+```
+
+A successful simulated event or a trust record alone cannot confirm delivery in your client.
 
 ## Understand a handoff result
 

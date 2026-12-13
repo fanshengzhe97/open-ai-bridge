@@ -8,7 +8,7 @@
 
 **Upgrade.** Existing 1.0 users can keep their profiles, bindings, memory and skill links when updating in place. Hooks are opt-in. Follow the [upgrade steps](docs/configuration.md#upgrade-and-uninstall) and review new commands before trusting them.
 
-**Known limitation.** Manual handoff is the reliable fallback on Codex. Actual preview delivery for a manually submitted prompt in a paired Codex desktop chat remains unconfirmed. See [the compatibility table](docs/architecture.md#compatibility).
+**Post-release verification.** Live previews worked in both directions in paired WSL desktop chats. A manually submitted Codex prompt returned the correct peer result without invoking a tool. The manual `resume` cursor stayed unchanged. See [the compatibility table](docs/architecture.md#compatibility).
 
 ## 1.0.0
 
