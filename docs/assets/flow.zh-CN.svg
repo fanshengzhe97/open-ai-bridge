@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1040 400" width="1040" height="400" role="img" aria-labelledby="title desc">
+<title id="title">读取对话与执行任务</title>
+<desc id="desc">接手与回查按需读取本机记录。委派启动独立任务并取回本地报告。</desc>
+<rect width="1040" height="400" rx="18" fill="#101720"/>
+<path d="M32 200H1008" stroke="#314156"/>
+<g font-family="DejaVu Sans, Arial, Microsoft YaHei, WenQuanYi Micro Hei, sans-serif">
+<circle cx="42" cy="41" r="7" fill="#56e9d0"/>
+<text x="64" y="49" text-anchor="start" font-size="25" font-weight="700" fill="#56e9d0">接手与回查</text>
+<text x="1006" y="48" text-anchor="end" font-size="19" font-weight="400" fill="#afbed2">按需读取本机记录，不唤醒对端</text>
+<rect x="34" y="74" width="288" height="96" rx="12" fill="#182432" stroke="#405069" stroke-width="1.6"/>
+<text x="178" y="113" text-anchor="middle" font-size="22" font-weight="700" fill="#e4edf7">本机记录</text>
+<text x="178" y="144" text-anchor="middle" font-size="18" font-weight="400" fill="#afbed2">Codex 或 Antigravity</text>
+<path d="M332 122h32m-9 -8 9 8-9 8" fill="none" stroke="#56e9d0" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="376" y="74" width="288" height="96" rx="12" fill="#182432" stroke="#56e9d0" stroke-width="1.6"/>
+<text x="520" y="113" text-anchor="middle" font-size="22" font-weight="700" fill="#e4edf7">AI Bridge</text>
+<text x="520" y="144" text-anchor="middle" font-size="18" font-weight="400" fill="#afbed2">核对范围 · 选取原文</text>
+<path d="M674 122h32m-9 -8 9 8-9 8" fill="none" stroke="#56e9d0" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="718" y="74" width="288" height="96" rx="12" fill="#182432" stroke="#405069" stroke-width="1.6"/>
+<text x="862" y="113" text-anchor="middle" font-size="22" font-weight="700" fill="#e4edf7">接收端聊天</text>
+<text x="862" y="144" text-anchor="middle" font-size="18" font-weight="400" fill="#afbed2">节选与原文引用</text>
+<circle cx="42" cy="241" r="7" fill="#ffbe75"/>
+<text x="64" y="249" text-anchor="start" font-size="25" font-weight="700" fill="#ffbe75">委派</text>
+<text x="1006" y="248" text-anchor="end" font-size="19" font-weight="400" fill="#afbed2">独立执行，消耗模型额度</text>
+<rect x="34" y="274" width="288" height="96" rx="12" fill="#182432" stroke="#405069" stroke-width="1.6"/>
+<text x="178" y="313" text-anchor="middle" font-size="22" font-weight="700" fill="#e4edf7">Antigravity</text>
+<text x="178" y="344" text-anchor="middle" font-size="18" font-weight="400" fill="#afbed2">任务与权限</text>
+<path d="M332 322h32m-9 -8 9 8-9 8" fill="none" stroke="#ffbe75" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="376" y="274" width="288" height="96" rx="12" fill="#182432" stroke="#ffbe75" stroke-width="1.6"/>
+<text x="520" y="313" text-anchor="middle" font-size="22" font-weight="700" fill="#e4edf7">Codex 独立任务</text>
+<text x="520" y="344" text-anchor="middle" font-size="18" font-weight="400" fill="#afbed2">App Server · 调用模型</text>
+<path d="M674 322h32m-9 -8 9 8-9 8" fill="none" stroke="#ffbe75" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+<rect x="718" y="274" width="288" height="96" rx="12" fill="#182432" stroke="#405069" stroke-width="1.6"/>
+<text x="862" y="313" text-anchor="middle" font-size="22" font-weight="700" fill="#e4edf7">本地报告</text>
+<text x="862" y="344" text-anchor="middle" font-size="18" font-weight="400" fill="#afbed2">结论与证据</text>
+</g>
+</svg>

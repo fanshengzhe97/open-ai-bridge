@@ -14,6 +14,10 @@ dist/
 *.private.toml
 # Runtime data is stored outside the checkout. Also protect accidental copies.
 /data/
+/dispatch/
+/tasks/
+**/auth.json
+**/auth.json.*
 /config/
 /memory/
 /backups/

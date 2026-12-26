@@ -7,11 +7,13 @@ from pathlib import Path
 import re
 import sqlite3
 from stat import S_ISREG
+import sys
 import tomllib
 
 from .adapters import antigravity
 from .adapters.snapshot import metadata_copy
 from .links import _identity
+from .path_identity import same_existing_path
 from .store import atomic_write
 from .privacy import safe_text
 from .scope import HOSTS, READERS, Project, canonical, key
@@ -70,8 +72,12 @@ def _brain(project, host, cache):
                     workspace = next(iter(paths), "")
                     if project.conflicts(workspace):
                         continue
-                    if (workspace in ("", canonical(str(home))) or identity in project.selected or
-                            any(workspace == r or workspace.startswith(r + "/") for r in project.roots)):
+                    same_home = workspace == canonical(str(home)) or (
+                        sys.platform == "darwin" and bool(workspace)
+                        and same_existing_path(Path(workspace), home)
+                    )
+                    if (workspace == "" or same_home or identity in project.selected or
+                            project.inside_root(workspace)):
                         cache[slot].add(sid)
         except (sqlite3.Error, OSError, RuntimeError, ValueError):
             cache[slot] = set()
@@ -174,7 +180,7 @@ def _listing(args, project, attached, reserved):
     return dict(project=project.name, total=len(rows), attached=len(attached),
                 by_kind=dict(Counter(row["kind"] for row in rows)),
                 candidates=rows[args.offset:args.offset + args.limit],
-                notice="只列 Markdown 路径和引用。Codex 原生库用 project memory --native 按整段授权单独读取。")
+                notice="只列 Markdown 路径和引用。")
 
 
 _HEADER = re.compile(r"[ \t]*\[\[[ \t]*documents[ \t]*\]\][ \t]*(#.*)?")

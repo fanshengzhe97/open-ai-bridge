@@ -14,10 +14,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  delivery:
+    name: Delivery regression and 10,000 workflows
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+      - name: Compare delivery against the base checkout
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          export HOME="$(mktemp -d)"
+          if [[ -z "$BASE" || "$BASE" == 0000000000000000000000000000000000000000 ]]; then
+            BASE="$(git rev-parse --verify -q HEAD^1 || true)"
+          fi
+          if [[ -n "$BASE" ]]; then
+            previous="$(mktemp -d)"
+            git archive "$BASE" | tar -xf - -C "$previous"
+            python3 -IB tests/compare_delivery.py "$previous"
+          else
+            python3 -IB tests/compare_delivery.py
+          fi
+          test -z "$(ls -A "$HOME")"
+      - name: Verify authored messages across state transitions
+        run: |
+          export HOME="$(mktemp -d)"
+          PYTHONPATH=src python3 -B -m tests.workflows --jobs 2 --cases 10000 --seed 165000
+          test -z "$(ls -A "$HOME")"
+
   test:
     name: Python ${{ matrix.python }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -38,8 +73,79 @@ jobs:
       - name: Verify the installed CLI outside the checkout
         if: matrix.python == '3.14'
         run: |
-          python3 -m pip install --no-deps .
+          (umask 077 && python3 -IB scripts/build_release.py "$RUNNER_TEMP/rc-dist")
+          (umask 022 && python3 -IB scripts/build_release.py "$RUNNER_TEMP/rc-rebuild")
+          (cd "$RUNNER_TEMP/rc-rebuild" && sha256sum --check "$RUNNER_TEMP/rc-dist/SHA256SUMS")
+          (cd "$RUNNER_TEMP/rc-dist" && sha256sum --check SHA256SUMS)
+          python3 -m pip install --no-deps "$RUNNER_TEMP"/rc-dist/*.whl
           cd "$RUNNER_TEMP"
           export HOME="$(mktemp -d)"
           ai-bridge --version
           ai-bridge project list
+      - name: Check the documented ZIP install without executable bits
+        if: matrix.python == '3.14'
+        run: |
+          export HOME="$(mktemp -d)"
+          version="$(./ai-bridge --version)"
+          cd "$(mktemp -d)"
+          (umask 077 && python3 -m zipfile -e "$RUNNER_TEMP"/rc-dist/*.zip .)
+          cd "ai-bridge-${version/rc/-rc.}"
+          chmod u+x ai-bridge install.sh scripts/dispatch.py
+          test "$(./ai-bridge --version)" = "$version"
+          ./install.sh
+          ./install.sh --uninstall
+      - name: Check the source archive and optional hooks in isolation
+        if: matrix.python == '3.14'
+        run: |
+          export HOME="$(mktemp -d)"
+          release="$RUNNER_TEMP/source-check"
+          mkdir "$release"
+          git archive --format=tar 'HEAD^{tree}' | tar -xf - -C "$release"
+          cd "$release"
+          test "$(./ai-bridge --version)" = "$(ai-bridge --version)"
+          python3 -IB scripts/skill.py enable
+          python3 -IB scripts/hooks.py enable --client codex
+          python3 -IB scripts/hooks.py disable
+          python3 -IB scripts/skill.py disable
+          ./ai-bridge project add demo --no-project --apply
+          ./ai-bridge -p demo status
+          PYTHONPATH=src python3 -B -m unittest \
+            tests.test_quickstart tests.test_continuity tests.test_automatic tests.test_bound_history \
+            tests.test_explicit tests.test_export tests.test_manual_binding tests.test_recipient
+
+  macos:
+    name: macOS (Python 3.12 + libzstd)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
+      - name: Install libzstd
+        run: brew install zstd
+      - name: Test the checkout with an empty home
+        run: |
+          export TMPDIR="$(realpath "${TMPDIR:-/tmp}")"
+          export HOME="$(realpath "$(mktemp -d)")"
+          ./ai-bridge --version
+          PYTHONPATH=src python3 -B -m unittest discover -s tests -t .
+      - name: Smoke-test install.sh and system Python re-exec in isolation
+        run: |
+          export TMPDIR="$(realpath "${TMPDIR:-/tmp}")"
+          export HOME="$(realpath "$(mktemp -d)")"
+          if [[ -x /usr/bin/python3 ]]; then
+            /usr/bin/python3 -IB ./ai-bridge --version
+            /usr/bin/python3 -IB ./scripts/skill.py status
+            /usr/bin/python3 -IB ./scripts/dispatch.py --help >/dev/null
+          fi
+          ./install.sh --no-dispatch
+          ./install.sh --dispatch-only
+          ./install.sh --dispatch-only --status
+          ./install.sh --no-dispatch --uninstall
+          ./install.sh --dispatch-only --uninstall
+          ./install.sh
+          ./install.sh --status
+          ./install.sh --uninstall

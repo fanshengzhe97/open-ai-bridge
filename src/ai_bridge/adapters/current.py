@@ -4,7 +4,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from . import antigravity, codex, pages
+from . import antigravity, codex, pages, rollout
 from .snapshot import metadata_copy
 from ..model import Source
 
@@ -45,6 +45,12 @@ def _codex(home, sid):
                 logical = codex._header(candidate).get("session_id")
                 if isinstance(logical, str) and pages.UUID.fullmatch(logical):
                     rows = db.execute(sql, (logical,)).fetchall()
+        if not rows:
+            parent = [c for c in ("attached_thread_parent_id", "parent_thread_id", "forked_from_id", "agent_path")
+                      if c in columns]
+            if parent and db.execute("SELECT 1 FROM threads WHERE id=? AND (" +
+                                     " OR ".join(c + " IS NOT NULL" for c in parent) + ")", (sid,)).fetchone():
+                raise ValueError("当前是分支、附属或子任务聊天，请在独立主聊天中操作")
         if len(rows) != 1:
             raise ValueError(_UNKNOWN)
         head = dict(rows[0])
@@ -66,7 +72,7 @@ def _codex(home, sid):
     files = {}
     path = tip
     while path:
-        physical = path.stem[-36:]
+        physical = rollout.page_id(path)
         if physical in files or not pages.UUID.fullmatch(physical):
             raise ValueError(_UNKNOWN)
         files[physical] = (path, meta)
@@ -82,7 +88,7 @@ def _codex(home, sid):
             raise ValueError(_UNKNOWN)
         meta = codex._header(path)
     src = pages.resolve(logical, "wsl", files, head, desktop_created=head["thread_source"] == "agent_created_thread")
-    if sid not in files or not src or any(not codex.header_matches(src, p, files[p.path.stem[-36:]][1]) for p in src.pages):
+    if sid not in files or not src or any(not codex.header_matches(src, p, files[rollout.page_id(p.path)][1]) for p in src.pages):
         raise ValueError(_UNKNOWN)
     return src
 
@@ -90,14 +96,21 @@ def _codex(home, sid):
 def _locations(sessions):
     names = {}
     for log in codex._logs(sessions):
-        physical = log.stem[-36:]
+        physical = rollout.page_id(log)
         names[physical] = log if physical not in names else None
     return names
 
 
-def _antigravity(home, sid):
+def _valid_session(sid):
+    return isinstance(sid, str) and sid not in (".", "..") and re.fullmatch(r"[\w.-]{1,160}", sid, re.ASCII)
+
+
+def antigravity_parent(home, sid, host="wsl"):
+    """Read a registered history parent. Only resolve() can select an active caller."""
+    if not _valid_session(sid):
+        raise ValueError(_UNKNOWN)
     root = home / ".gemini/antigravity"
-    src = antigravity.selected(home, "wsl", sid)
+    src = antigravity.selected(home, host, sid)
     if src is None or src.path.name != "transcript_full.jsonl":
         raise ValueError(_UNKNOWN)
     with metadata_copy(root / "conversation_summaries.db") as db:
@@ -108,23 +121,69 @@ def _antigravity(home, sid):
             AND coalesce(parent_conversation_id,'')='' LIMIT 2""", (sid,)).fetchall()
         if len(rows) != 1:
             raise ValueError(_UNKNOWN)
+        children = frozenset()
         if db.execute("SELECT 1 FROM sqlite_schema WHERE name='conversation_parents'").fetchone():
             if db.execute("SELECT 1 FROM conversation_parents WHERE conversation_id=? AND "
                           "coalesce(parent_id,'')<>''", (sid,)).fetchone():
                 raise ValueError(_UNKNOWN)
+            # A completed worker can have killed=1. Use its direct parent, not its running state.
+            rows_of_children = db.execute("""SELECT conversation_id FROM conversation_summaries s
+                WHERE parent_conversation_id=? AND nesting_depth=1 AND conversation_id<>?
+                AND NOT EXISTS (SELECT 1 FROM conversation_parents p
+                    WHERE p.conversation_id=s.conversation_id AND p.parent_id<>?)
+                AND (SELECT count(*) FROM conversation_summaries t
+                     WHERE t.conversation_id=s.conversation_id)=1""", (sid, sid, sid))
+            children = frozenset(cid for (cid,) in rows_of_children if isinstance(cid, str) and pages.UUID.fullmatch(cid))
         raw, count, project_id = rows[0]
         paths = antigravity._workspace_uris(raw)
         if (type(count) is not int or count < 0 or len(paths) > 1 or "" in paths
                 or (not paths and project_id not in ("outside-of-project", None, ""))):
             raise ValueError(_UNKNOWN)
-        return replace(src, workspace=next(iter(paths), ""), step_count=count)
+        return replace(src, workspace=next(iter(paths), ""), step_count=count, children=children)
+
+
+def still_running(home, parent, jobs, *, background=False):
+    """Check open dispatches from this request against current native state."""
+    children = {job[6:] for job in jobs if job.startswith("child:")} & parent.children
+    if not children and not background:
+        return False
+    with metadata_copy(home / ".gemini/antigravity/conversation_summaries.db") as db:
+        if db is None:
+            return False
+        try:
+            # RUNNING alone could just be the incoming sync prompt.
+            rows = db.execute("""SELECT conversation_id, status, not_fully_idle FROM conversation_summaries
+                WHERE killed=0 AND ((parent_conversation_id=? AND nesting_depth=1)
+                  OR (conversation_id=? AND nesting_depth=0 AND not_fully_idle=1))""",
+                              (parent.session, parent.session if background else None))
+            return any((cid in children or background and cid == parent.session) and antigravity.busy(status, active)
+                       for cid, status, active in rows)
+        except sqlite3.Error:
+            return False
+
+
+def retry_child(home, parent, child):
+    """Wait on a missing or just-arrived direct link, never a conflicting one."""
+    if not pages.UUID.fullmatch(child):
+        return False
+    with metadata_copy(home / ".gemini/antigravity/conversation_summaries.db") as db:
+        if db is None or not db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='conversation_parents'").fetchone():
+            return False
+        if db.execute("SELECT 1 FROM conversation_parents WHERE conversation_id=? AND parent_id<>?",
+                      (child, parent)).fetchone():
+            return False
+        rows = db.execute("SELECT parent_conversation_id, nesting_depth FROM conversation_summaries "
+                          "WHERE conversation_id=? LIMIT 2", (child,)).fetchall()
+        # If the row arrived since the original snapshot, the next read must
+        # still reverify the launch and notification against a single snapshot.
+        return not rows or rows == [(parent, 1)]
 
 
 def resolve(home, provider, sid):
-    if (home != Path.home().resolve() or not isinstance(sid, str)
-            or not re.fullmatch(r"[\w.-]{1,160}", sid, re.ASCII) or sid in (".", "..")):
+    if home != Path.home().resolve() or not _valid_session(sid):
         raise ValueError(_UNKNOWN)
     try:
-        return {"codex": _codex, "antigravity": _antigravity}[provider](home, sid)
+        return {"codex": _codex, "antigravity": antigravity_parent}[provider](home, sid)
     except (sqlite3.Error, OSError, KeyError, TypeError) as exc:
         raise ValueError(_UNKNOWN) from exc

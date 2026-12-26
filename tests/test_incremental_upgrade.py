@@ -53,8 +53,11 @@ class IncrementalTests(TestCase):
         with patch.object(index, "_import_thread", side_effect=AssertionError()):
             with self.assertRaises(ValueError):
                 index.expand(project, ref)
-            with self.assertRaises(ValueError):
-                index.expand(project, ref.replace(".n", ".p"), refresh=True)
+            for direction in ("n", "p"):
+                bad = ref.replace(".v", "." + direction)
+                self.assertNotEqual(bad, ref)
+                with self.assertRaises(ValueError):
+                    index.expand(project, bad, refresh=True)
         with patch.object(index, "_import_thread", wraps=index._import_thread) as load:
             self.assertEqual(index.expand(project, ref, refresh=True), original)
             self.assertEqual(index.expand(project, ref, refresh=True), original)

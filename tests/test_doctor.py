@@ -84,6 +84,38 @@ class DoctorTests(TestCase):
         self.ag.unlink()
         self.assertEqual(compatibility.probe(p, "antigravity"), {"status": "missing_source"})
 
+    def test_live_append_rechecks_permissions_and_discards_partial_counts(self):
+        from ai_bridge import index
+
+        line = json.dumps(dict(type="USER_INPUT", source="USER_EXPLICIT", status="DONE", content="test")) + "\n"
+        put = index._put
+
+        def append_during_import(*args):
+            if self.ag.stat().st_size == len(line):
+                with self.ag.open("a") as out:
+                    out.write(line)
+            return put(*args)
+
+        self.ag.write_text(line)
+        with (patch.object(index, "_put", append_during_import),
+              patch.object(Project, "sources", autospec=True, side_effect=Project.sources) as scan):
+            result = compatibility.probe(self.project, "antigravity")
+        self.assertEqual(scan.call_count, 2)
+        self.assertEqual((result["status"], result["visible"], result["sessions"]), ("ok", 2, 1))
+        self.assertFalse(self.state.exists())
+
+    def test_repeated_growth_does_not_mask_other_failures_or_retry_forever(self):
+        from ai_bridge import index
+
+        with patch.object(index, "_import_thread", side_effect=index._LogGrew) as reader:
+            result = compatibility.probe(self.project, "codex")
+        self.assertEqual(reader.call_count, 2)
+        self.assertEqual(result, {"status": "review", "reason": "active_append"})
+        with patch.object(index, "_import_thread", side_effect=ValueError("private")) as reader:
+            self.assertEqual(compatibility.probe(self.project, "codex"), {"status": "failed"})
+        self.assertEqual(reader.call_count, 1)
+        self.assertFalse(self.state.exists())
+
     def test_native_db_missing_unavailable_incompatible_and_migrated(self):
         self.assertEqual(compatibility.inspect(self.home, "antigravity")["status"], "missing")
         path = self.home / ".gemini/antigravity/conversation_summaries.db"
@@ -98,6 +130,19 @@ class DoctorTests(TestCase):
         db.close()
         report = compatibility.inspect(self.home, "antigravity")
         self.assertEqual((report["status"], report["user_version"]), ("changed", 7))
+
+    def test_v1_binding_is_preserved_and_diagnosed(self):
+        self.state.mkdir(parents=True, mode=0o700)
+        path = self.state / "binding.json"
+        v1 = json.dumps(dict(version=1, project="sample", ends={}, read={}, seen={}))
+        path.write_text(v1)
+        path.chmod(0o600)
+        for probe in (False, True):
+            result = check(self.project, self.repo, self.home, probe=probe)
+            self.assertIn("legacy_binding", result["errors"])
+            self.assertFalse(result["ready"])
+            self.assertIn("v1.1", result["next_step"])
+            self.assertEqual(path.read_text(), v1)
 
     def test_bad_binding_and_unusable_source_reported(self):
         self.state.mkdir(parents=True, mode=0o700)
@@ -117,3 +162,13 @@ class DoctorTests(TestCase):
         path.write_bytes(b"broken")
         self.assertEqual(self.diagnose()["cache"], "needs_refresh")
         self.assertEqual(path.read_bytes(), b"broken")
+
+    def test_doctor_reports_codex_dispatch_skill_when_present(self):
+        dskill = self.repo / "skills/codex-dispatch/SKILL.md"
+        dskill.parent.mkdir(parents=True)
+        dskill.write_text("---\nname: codex-dispatch\ndescription: dispatch\n---\nbody")
+        self.assertEqual(self.diagnose()["skills"]["codex-dispatch"], "absent")
+        dlink = self.home / ".gemini/config/skills/codex-dispatch/SKILL.md"
+        dlink.parent.mkdir(parents=True)
+        dlink.symlink_to(dskill)
+        self.assertEqual(self.diagnose()["skills"]["codex-dispatch"], "enabled")

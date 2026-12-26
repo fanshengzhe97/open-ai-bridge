@@ -1,6 +1,7 @@
 """Read SQLite metadata without creating a shared-memory file at the source."""
 from contextlib import closing, contextmanager, ExitStack
 from contextvars import ContextVar
+import errno
 from pathlib import Path
 import shutil
 import sqlite3
@@ -71,7 +72,7 @@ def metadata_request():
             _REQUEST.reset(token)
 
 
-def _snapshot(files: tuple[Path, Path]) -> dict[Path, tuple[int, ...]]:
+def _snapshot(files: tuple[Path, Path]) -> dict[Path, tuple]:
     state = {}
     for path in files:
         try:
@@ -80,7 +81,18 @@ def _snapshot(files: tuple[Path, Path]) -> dict[Path, tuple[int, ...]]:
             continue
         if not S_ISREG(stat.st_mode):
             raise OSError("Expected a regular database file")
-        state[path] = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+        # Include SQLite header (file change counter at 24..28, schema cookie at 40..44)
+        # and WAL header/tail so rapid same-size updates within one filesystem timestamp tick
+        # still invalidate the in-request snapshot cache.
+        try:
+            with path.open("rb") as fh:
+                head = fh.read(100)
+                if path.name.endswith("-wal") and stat.st_size > 100:
+                    fh.seek(max(100, stat.st_size - 64))
+                    head += fh.read(64)
+        except FileNotFoundError:
+            continue
+        state[path] = stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, head
     return state
 
 
@@ -91,11 +103,33 @@ def metadata_version(main: Path):
     return _snapshot((main, main.with_name(main.name + "-wal")))
 
 
+def _copy_files(version, cleanup):
+    """Keep the DB, WAL and SQLite scratch space on one private volume."""
+    for base in (None, Path.home()):
+        try:
+            with ExitStack() as attempt:
+                folder = Path(attempt.enter_context(TemporaryDirectory(dir=base, prefix=".ai-bridge-")))
+                # Leave room for SQLite to build the WAL index on the copy.
+                if shutil.disk_usage(folder).free < sum(v[2] for v in version.values()) + 1024**2:
+                    raise OSError(errno.ENOSPC, "snapshot")
+                for path in version:
+                    shutil.copyfile(path, folder / path.name)
+                cleanup.enter_context(attempt.pop_all())
+                return folder
+        except OSError as error:
+            if error.errno not in (errno.ENOSPC, errno.EDQUOT):
+                raise
+            if base is not None:
+                raise ValueError("临时空间不足，无法核验会话") from None
+
+
 @contextmanager
 def metadata_copy(main: Path):
     with lookup_boundary(), ExitStack() as local:
         copies, cleanup = _REQUEST.get() or ({}, local)
-        for _ in range(2):
+        # The desktop can publish a tool result and the parent state in quick
+        # succession. Keep at most one in-flight copy even during that burst.
+        for _ in range(3):
             before = metadata_version(main)
             if main not in before:
                 copies.pop(main, None)
@@ -103,11 +137,11 @@ def metadata_copy(main: Path):
                 return
             version, target, routing = copies.get(main, (None, None, None))
             if before != version:
-                directory = Path(cleanup.enter_context(TemporaryDirectory()))
-                for path in before:
-                    shutil.copyfile(path, directory / path.name)
-                if before != metadata_version(main):
-                    continue
+                with ExitStack() as trial:
+                    directory = _copy_files(before, trial)
+                    if before != metadata_version(main):
+                        continue
+                    cleanup.enter_context(trial.pop_all())
                 target = directory / main.name
                 routing = {}
                 copies[main] = before, target, routing

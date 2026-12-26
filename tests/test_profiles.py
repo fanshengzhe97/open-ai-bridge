@@ -32,7 +32,7 @@ class ProfileTests(unittest.TestCase):
     def command(self, *args, cwd=None):
         return profiles.run(self.parser.parse_args(list(map(str, args))), self.repo, cwd or self.cwd)
 
-    def test_preview_add_list_and_exact_match(self):
+    def test_preview_add_list_and_workspace_match(self):
         args = ("add", "alpha", "--root", "../other", "--windows-home", self.windows,
                 "--include", "antigravity@wsl:abc", "--include", "codex@windows:xyz")
         (self.cwd / "fake.local.toml").write_text("unused")
@@ -54,8 +54,10 @@ class ProfileTests(unittest.TestCase):
                 self.assertEqual(here(self.repo, root), project)
             sub = self.cwd / "sub"
             sub.mkdir()
+            self.assertEqual(here(self.repo, sub), project)
+            self.assertNotIn(str(sub), project.roots)
             with self.assertRaises(ValueError):
-                here(self.repo, sub)
+                here(self.repo, self.home)
             listed, = self.command("list")["projects"]
             self.assertEqual((listed["project"], listed["included_ids"]), ("alpha", 2))
             self.assertNotIn("include", listed)
@@ -146,9 +148,10 @@ class ProfileTests(unittest.TestCase):
 
     def test_named_temp_fallback_and_interrupted_write(self):
         real_open = os.open
+        tmpfile_flag = getattr(os, "O_TMPFILE", 0)
 
         def unsupported(path, flags, *args, **kwargs):
-            if flags & os.O_TMPFILE == os.O_TMPFILE:
+            if tmpfile_flag and flags & tmpfile_flag == tmpfile_flag:
                 raise OSError(errno.EOPNOTSUPP, "temporary inode unsupported")
             return real_open(path, flags, *args, **kwargs)
 

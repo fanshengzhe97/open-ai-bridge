@@ -1,14 +1,16 @@
 """Read local Codex rollout headers and visible conversation text only."""
 from collections.abc import Iterable
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 from stat import S_ISREG
 
-from ..model import Message, Page, Source
-from . import PRIVATE_ENVELOPE, pages
+from .. import media as media_mod
+from ..model import MediaRefMeta, Message, Page, Source
+from . import PRIVATE_ENVELOPE, answer_shape, pages, rollout
 from .snapshot import header_cache
 
 
@@ -32,9 +34,9 @@ def rollback(record: dict) -> bool:
 
 def _answers(text, tag, field):
     try:
-        raw = text.split(f"<{tag}>", 1)[1].split(f"</{tag}>", 1)[0]
-        entries = json.loads(raw)
-        if isinstance(entries, list):
+        raw = text.split(f"<{tag}>", 1)[1].lstrip()
+        entries, end = json.JSONDecoder().raw_decode(raw)
+        if isinstance(entries, list) and raw[end:].lstrip().startswith(f"</{tag}>"):
             return [v[field].strip() for v in entries if isinstance(v, dict)
                     and isinstance(v.get(field), str) and v[field].strip()]
     except (IndexError, ValueError, RecursionError):
@@ -68,7 +70,55 @@ def _user_text(text: str, authored=False) -> str:
     return text
 
 
-def parse(record: dict) -> Message | None:
+def extract_media(record: dict) -> list[dict]:
+    """Return user image attachment descriptors ({kind, mime, uri, bytes_est}) without decoding base64."""
+    if not isinstance(record, dict) or record.get("type") != "response_item":
+        return []
+    p = record.get("payload")
+    if not isinstance(p, dict) or p.get("type") != "message" or p.get("role") != "user":
+        return []
+    content = p.get("content")
+    if p.get("status", "completed") != "completed" or not isinstance(content, list) or p.get("tool_calls"):
+        return []
+    metadata = p.get("internal_chat_message_metadata_passthrough")
+    if metadata is not None and not isinstance(metadata, dict):
+        return []
+    kinds = metadata.get("content_item_kinds") if metadata else None
+    fields = (metadata or {}).get("content_item_metadata")
+    found: list[dict] = []
+    for i, item in enumerate(content):
+        if not isinstance(item, dict):
+            continue
+        itype = item.get("type")
+        if itype not in ("input_image", "local_image"):
+            continue
+        if kinds is not None and (not isinstance(kinds, list) or i >= len(kinds)
+                                  or kinds[i] not in ("user.image", "input_image", "local_image", "user.text")):
+            continue
+        origin = (fields[i].get("provenance") if isinstance(fields, list) and i < len(fields)
+                  and isinstance(fields[i], dict) else None)
+        if origin is not None and (not isinstance(origin, dict) or origin.get("type") != "user"):
+            continue
+        uri = item.get("image_url") if itype == "input_image" else (item.get("path") or item.get("uri") or "")
+        if not isinstance(uri, str) or not uri.strip():
+            continue
+        uri = uri.strip()
+        if uri.startswith("data:"):
+            parsed = media_mod.parse_data_url_header(uri)
+            if not parsed:
+                continue
+            mime, _, est = parsed
+            found.append({"kind": "data_url", "mime": mime, "uri": uri, "bytes_est": est})
+        else:
+            raw_mime = item.get("mime_type") or item.get("mime") or ""
+            mime = media_mod.normalize_mime(raw_mime) or media_mod.mime_from_path(uri)
+            if not mime:
+                continue
+            found.append({"kind": "file", "mime": mime, "uri": uri, "bytes_est": 0})
+    return found
+
+
+def parse(record: dict, *, keep_trailer=False, commentary=False) -> Message | None:
     if not isinstance(record, dict) or record.get("type") != "response_item":
         return None
     p = record.get("payload")
@@ -80,7 +130,9 @@ def parse(record: dict) -> Message | None:
         return None
     if role == "user":
         kind = "input_text"
-    elif role == "assistant" and p.get("phase") == "final_answer":
+    elif role == "assistant" and p.get("phase") == ("commentary" if commentary else "final_answer"):
+        if not commentary and answer_shape(record, False) is False:
+            return None
         kind = "output_text"
     else:
         return None
@@ -112,6 +164,16 @@ def parse(record: dict) -> Message | None:
                 return None
         elif text:
             parts.append(text)
+    media_meta: tuple[MediaRefMeta, ...] = ()
+    if role == "user":
+        raw_media = extract_media(record)
+        if raw_media:
+            media_meta = tuple(
+                MediaRefMeta(i, m["mime"], m["kind"], m["bytes_est"], media_mod.attachment_fingerprint(m))
+                for i, m in enumerate(raw_media, 1)
+            )
+            if not parts:
+                parts.append("[用户通过图片提问]")
     if not parts:
         return None
     stamp = record.get("timestamp")
@@ -119,12 +181,12 @@ def parse(record: dict) -> Message | None:
         datetime.fromisoformat(stamp)
     except (TypeError, ValueError):
         stamp = ""
-    return Message(role, "\n".join(parts), stamp)
+    return Message.visible(role, "\n".join(parts), stamp, keep_trailer=keep_trailer, media=media_meta)
 
 
 def _header(path: Path) -> dict:
     # A fork may replay the ancestor's metadata later in this same file.
-    with path.open("rb") as f:
+    with rollout.open_log(path) as f:
         if os.fstat(f.fileno()).st_nlink != 1:
             return {}
         for _ in range(8):
@@ -156,9 +218,22 @@ def _discovery_header(path, host):
         st = path.lstat()
         if not S_ISREG(st.st_mode) or st.st_nlink != 1:
             raise OSError("Invalid rollout")
-        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+        hasher = hashlib.blake2b(digest_size=16)
+        with path.open("rb") as fh:
+            for _ in range(8):
+                line = fh.readline(65537)
+                if not line:
+                    break
+                if len(line) > 65536:
+                    return None  # Oversize header line: bypass in-request cache to avoid prefix blind spot.
+                hasher.update(line)
+                if line.strip():
+                    break
+        return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, hasher.digest()
 
     version = generation()
+    if version is None:
+        return _header(path)
     hit = cache.get(path)
     if hit is not None and hit[0] == version:
         return hit[1].copy()
@@ -221,7 +296,7 @@ def header_matches(src: Source, page: Page | None, meta) -> bool:
     if not number:
         return not has_base
     previous = src.pages[number - 1]
-    return (isinstance(link, dict) and link.get("thread_id") == previous.path.stem[-36:]
+    return (isinstance(link, dict) and link.get("thread_id") == rollout.page_id(previous.path)
             and type(link.get("end_byte_offset")) is int and type(link.get("end_ordinal_exclusive")) is int
             and link.get("end_byte_offset") == previous.end
             and link.get("end_ordinal_exclusive") == sum(p.lines for p in src.pages[:number]))
@@ -237,7 +312,7 @@ def _logs(root: Path):
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(Path(entry.path))
-                elif (entry.name.startswith("rollout-") and entry.name.endswith(".jsonl")
+                elif (entry.name.startswith("rollout-") and entry.name.endswith((".jsonl", ".jsonl.zst"))
                       and entry.is_file(follow_symlinks=False)):
                     yield Path(entry.path)
 
@@ -257,7 +332,9 @@ def discover(home: Path, host: str, *, accept=None) -> Iterable[Source]:
         session = _id(meta.get("id", meta.get("session_id")))
         if meta.get("thread_source") == "agent_created_thread":
             continue
-        filename_id = pages.UUID.fullmatch(path.stem[-36:])
+        if path.suffix == ".zst" and meta.get("history_mode") != "paginated":
+            continue
+        filename_id = pages.UUID.fullmatch(rollout.page_id(path))
         # A broken or unsupported continuation cannot make its original rollout
         # a complete standalone file. It might contain a discarded suffix.
         if (meta.get("history_mode") != "paginated" and

@@ -81,7 +81,7 @@ def resolve(sid, host, files, head, *, desktop_created=False):
             or not all(isinstance(head[k], str) and head[k] for k in (*OWNER, "cwd"))):
         return None
     candidates = [k for k, pair in files.items() if pair and same_path(pair[0], head["rollout_path"], host)]
-    if len(candidates) != 1:
+    if len(candidates) != 1 or files[candidates[0]][0].suffix == ".zst":
         return None
     cwd = workspace(head["cwd"], host)
     owner = tuple(head[k] for k in OWNER)

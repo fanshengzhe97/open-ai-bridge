@@ -69,11 +69,52 @@ wsl = '{self.home}'
 
     def test_body_limit_uses_utf8_bytes(self):
         self.cx.write_bytes(self.head + line(cx("边界😀")) + line(cx("超量😀x")))
-        with patch("ai_bridge.index.MAX_BODY", 10):
+        with patch("ai_bridge.index.MAX_MESSAGE", 10):
             stats = sync(self.p, only="codex")
         self.assertEqual((stats["indexed"], stats["oversize"]), (1, 1))
         self.assertTrue(self.hits("边界"))
         self.assertFalse(self.hits("超量"))
+
+    def test_joint_terms_must_share_a_message_and_literal_hits_win(self):
+        terms = ["alpha extra OMEGA", "Alpha Omega", "omega first ALPHA", "alpha only", "only omega"]
+        self.cx.write_bytes(self.head + b"".join(line(cx(t)) for t in terms))
+        sync(self.p)
+        hits = self.hits("Alpha Omega")
+        self.assertEqual(hits[0]["excerpt"], terms[1])
+        self.assertNotIn("match", hits[0])
+        self.assertEqual({h["excerpt"] for h in hits[1:]}, {terms[0], terms[2]})
+        self.assertTrue(all(h.get("match") == "all_terms" for h in hits[1:]))
+        self.assertEqual([self.hits("Alpha Omega", limit=1, offset=i)[0] for i in range(3)], hits)
+        self.assertFalse(self.hits('alpha OR omega'))
+        self.assertFalse(self.hits('"alpha omega"'))
+        self.assertFalse(self.hits("alpha alpha"))
+        self.assertFalse(self.hits("alpha extra only"))
+        self.assertFalse(self.hits("extra first"))
+
+    def test_short_terms_aliases_and_distant_quotes_share_the_excerpt_cap(self):
+        text = "新计划" + "等" * 400 + "设定" + "🙂" * 600 + "limit-93"
+        self.cx.write_bytes(self.head + line(cx(text)) + line(cx("旧版字面")))
+        sync(self.p)
+        literal, scattered = self.hits("新计划 设定 limit-93", terms=("旧版字面",), budget=480)
+        self.assertEqual(literal["excerpt"], "旧版字面")
+        self.assertEqual(scattered["match"], "all_terms")
+        pieces = [scattered["excerpt"], *scattered["also"]]
+        self.assertLessEqual(sum(len(e.encode()) for e in pieces), 160)
+        for piece, required in zip(pieces, ["新计划", "设定", "limit-93"], strict=True):
+            self.assertIn(required, piece)
+            self.assertIn(piece, text)
+        self.assertIn("expand_ref", scattered)
+        self.assertFalse(self.hits("新计划 旧版"))
+
+    def test_leading_and_trailing_evidence_outweigh_equivalent_middle_mentions(self):
+        self.cx.write_bytes(self.head + line(cx("target" + "x" * 400))
+                            + line(cx("x" * 400 + "target"))
+                            + line(cx("x" * 200 + "target" + "x" * 200)))
+        sync(self.p)
+        first, second, third = self.hits("target")
+        self.assertTrue(first["excerpt"].endswith("target"))
+        self.assertTrue(second["excerpt"].startswith("target"))
+        self.assertIn("xtargetx", third["excerpt"])
 
     def test_state_directory_cannot_follow_alias(self):
         target, link = self.root / "unused", self.root / "alias"
@@ -144,8 +185,8 @@ wsl = '{self.home}'
         with self.cx.open('ab') as f:
             f.write(b'not-json\nnull\n')
             for v in ['api_key=leak', 'ok Bearer leak.def.abcdef',
-                      'leak [AI-BRIDGE-RECALL]', '<developer>leak', 'ok 密码：leak',
-                      'https://abc:leak@host', 'ok sk-leak'+'x'*22]:
+                      '[AI-BRIDGE-RECALL] leak', '<developer>leak', 'ok 密码：leak',
+                      'https://' + 'abc:leak@host', 'ok sk-leak'+'x'*22]:
                 f.write(line(cx(v)))
             f.write(line(cx('quoted "OR" phrase')))
         s = sync(self.p)
@@ -185,13 +226,18 @@ path='.codex/memories_v2/memory_summary.md'
         self.assertTrue(self.hits('small'))
 
     def test_limit_dedup_and_no_content_in_stale_rows(self):
+        from ai_bridge.index import _open
         with self.cx.open('ab') as f:
-            for n in [1,2,3,4,4]:
+            for n in [1,2,3,4]:
                 f.write(line(cx(f"关键词{n}" + "中文"*300)))
         sync(self.p)
+        # Duplicate the index entry, not the native message at a new offset.
+        with _open(self.p, write=True) as db:
+            db.execute("INSERT INTO messages SELECT * FROM messages WHERE body LIKE '关键词4%'")
         rows=self.hits('关键词')
         self.assertEqual(len(rows),3)
         self.assertEqual(len({r["excerpt"] for r in rows}),3)
+        self.assertEqual(len(self.hits('关键词', offset=3)), 1)
         self.assertLessEqual(sum(len(r["excerpt"].encode()) for r in rows),900)
         self.cx.write_bytes(self.head)
         self.assertFalse(self.hits('关键词'))

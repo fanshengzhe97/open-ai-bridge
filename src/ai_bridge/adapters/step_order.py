@@ -10,13 +10,17 @@ class Uncertain(Exception):
     """A mixed or malformed step format cannot establish visibility."""
 
 
+# Invalidate only desktop rows when the handling of system deliveries changes.
+_FORMAT = "ag3"
+
+
 def prefix(limit):
-    return f"ag1:{limit if limit is not None else '-'}:"
+    return f"{_FORMAT}:{limit if limit is not None else '-'}:"
 
 
 def resumable(guard, limit):
     """Resume a monotone prefix only if every earlier step was in range."""
-    match = re.fullmatch(r"ag1:(-|\d+):(start|plain|\d+):([0-9a-f]{64})", guard or "")
+    match = re.fullmatch(_FORMAT + r":(-|\d+):(start|plain|\d+):([0-9a-f]{64})", guard or "")
     if not match or (match[1] == "-") != (limit is None):
         return None
     last = match[2]

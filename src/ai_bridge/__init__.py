@@ -1,2 +1,2 @@
-"""Private, local lookup for approved conversation history."""
-__version__ = "1.1.0"
+"""Local session handoff, recall and optional task delegation."""
+__version__ = "2.0.0"

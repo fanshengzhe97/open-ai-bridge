@@ -31,7 +31,7 @@ class PageTests(TestCase):
     def setUp(self):
         tmp = TemporaryDirectory(dir="/tmp")
         self.addCleanup(tmp.cleanup)
-        root = Path(tmp.name)
+        root = Path(tmp.name).resolve()
         home = root / "home"
         self.sessions = home / ".codex/sessions/2026/01/01"
         self.sessions.mkdir(parents=True)

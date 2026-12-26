@@ -10,11 +10,19 @@ from contextlib import closing
 from unittest.mock import patch
 import uuid
 
-from ai_bridge import cli, scope, index
+from ai_bridge import binding, cli, scope, index
 from ai_bridge.adapters import snapshot
 
 BIN = Path(__file__).resolve().parents[1] / "ai-bridge"
 STAMP = "2026-01-02T03:04:05Z"
+
+
+def prefix_preview():
+    """Recreate the pre-1.4.8 offset and signed prefix, using the original source."""
+    render = binding.Pair._render
+    def prefix(*args, **kwargs):
+        return render(*args, **(kwargs | {"split": False}))
+    return patch.object(binding.Pair, "_render", prefix)
 
 
 def sql(db, text, parameters=()):
@@ -25,6 +33,11 @@ def sql(db, text, parameters=()):
 def append(log, row):
     with log.open("ab") as f:
         f.write((json.dumps(row, ensure_ascii=False) + "\n").encode())
+
+
+AG_DELIVERY = ("Client notice.\n\n<SYSTEM_MESSAGE>\n"
+               "[Message] timestamp=2026-01-02T03:04:05Z sender=system "
+               "priority=MESSAGE_PRIORITY_HIGH content=external request\n</SYSTEM_MESSAGE>")
 
 
 class PairTests(unittest.TestCase):
@@ -128,6 +141,8 @@ class PairTests(unittest.TestCase):
             self.cx("event_msg", type="task_complete", turn_id="t")
 
     def link(self, *options):
+        # Isolate the binding scope from whole-history search grants.
+        options += ("--no-history",)
         self.cli("bind", *options, actor=self.a)
         self.cli("bind", *options, actor=self.c)
 
@@ -142,7 +157,7 @@ class PairTests(unittest.TestCase):
         ag = {"ANTIGRAVITY_CONVERSATION_ID": self.aid}
         cx = {"CODEX_THREAD_ID": self.sid}
         for env in (ag, cx):
-            self.assertFalse(call(env, "-p", "sample", "bind")["history_including_future"])
+            self.assertFalse(call(env, "-p", "sample", "bind", "--future-only")["history_including_future"])
         for n in range(3):
             self.ag("question", f"<USER_REQUEST>q{n}</USER_REQUEST>hidden")
             self.ag("reply", tool_calls=[{"name": "run_command"}, {"name": "update_focus"}])
@@ -173,6 +188,39 @@ class PairTests(unittest.TestCase):
         self.assertEqual(len(self.pull()["turns"][0]["answers"]), 2)
         self.cli("bind", "--restart", "--include-current", actor=self.c)
         self.assertEqual(self.pull(actor=self.a)["turns"][0]["request"]["text"], "old codex")
+
+    def test_external_delivery_is_not_a_late_answer_or_a_user(self):
+        self.link()
+        self.ag("question", "first")
+        self.ag("reply", "original")
+        self.assertEqual(self.pull()["turns"][0]["answers"], [{"text": "original"}])
+        self.ag("SYSTEM_MESSAGE", AG_DELIVERY)
+        self.ag("reply", "external ack")
+        self.ag("CHECKPOINT")
+        self.ag("reply", "another ack")
+        self.assertEqual(self.pull()["status"], "empty")
+        for who, target in ((self.a, "local"), (self.c, "peer")):
+            got = self.cli("recover", target, actor=who)
+            self.assertEqual(got["turns"][0]["answers"], [{"text": "original"}])
+        self.ag("question", "new question")
+        self.ag("reply", "new answer")
+        row, = self.pull()["turns"]
+        self.assertEqual(row["request"]["text"], "new question")
+        self.assertEqual(row["answers"], [{"text": "new answer"}])
+
+    def test_external_delivery_does_not_complete_unanswered_work(self):
+        self.link()
+        self.ag("question", "unfinished")
+        self.ag("SYSTEM_MESSAGE", AG_DELIVERY)
+        self.ag("reply", "external ack")
+        result = self.pull()
+        self.assertEqual(result["status"], "gap")
+        self.assertEqual(result["turns"], [])
+        self.ag("question", "continue")
+        self.ag("reply", "safe")
+        result = self.pull()
+        self.assertTrue(result["gaps"])
+        self.assertEqual(result["turns"][0]["answers"], [{"text": "safe"}])
 
     def test_late_answers_and_system_wake(self):
         self.link()
@@ -229,14 +277,14 @@ class PairTests(unittest.TestCase):
         with patch.object(index, "sync", side_effect=AssertionError), patch.object(
                 scope.Project, "sources", side_effect=AssertionError):
             out = self.pull()
-            self.assertTrue(out["earlier"])
-            self.assertEqual(out["turns"][0]["answers"][0]["text"], "4")
+            self.assertEqual([g["answers"][0]["text"] for g in out["turns"]], list("01234"))
             for i in range(5, 9):
                 add(i)
             out = self.pull("--turns", "3")
-            self.assertTrue(out["more"])
-            self.assertEqual([g["answers"][0]["text"] for g in out["turns"]], ["5","6","7"])
-            self.assertEqual(self.pull()["turns"][0]["answers"][0]["text"], "8")
+            self.assertEqual(out["omitted_earlier"], 1)
+            self.assertEqual([g["answers"][0]["text"] for g in out["turns"]], ["6", "7", "8"])
+            earlier = self.cli("expand", out["earlier_ref"], actor=self.c)
+            self.assertEqual(earlier["turns"][0]["answers"][0]["text"], "5")
             with patch.object(snapshot.shutil, "copyfile", wraps=snapshot.shutil.copyfile) as copies:
                 self.assertEqual(self.pull()["status"], "empty")
                 self.assertEqual(copies.call_count, 2)
@@ -273,7 +321,7 @@ class PairTests(unittest.TestCase):
         self.ag("reply", text)
         row, = self.pull()["turns"]
         req, answer = row["request"], row["answers"][0]
-        self.assertLessEqual(len((req["text"] + answer["text"]).encode()), 3072)
+        self.assertLessEqual(len((req["text"] + answer["text"] + answer["tail"]).encode()), 12288)
         self.assertEqual(self.cli("expand", req["expand_ref"], actor=self.c)["text"], "问"*1024)
         ref, found = answer["expand_ref"], ""
         while ref:
@@ -283,7 +331,7 @@ class PairTests(unittest.TestCase):
         self.assertEqual(found, text)
         self.assertEqual(self.pull()["status"], "empty")
         self.cli("bind", "--remove", "antigravity")
-        self.cli("bind", actor=self.a)
+        self.cli("bind", "--future-only", actor=self.a)
         self.assertEqual(self.pull()["status"], "empty")
         with self.assertRaises(ValueError):
             self.cli("expand", answer["expand_ref"], actor=self.c)
@@ -298,7 +346,7 @@ class PairTests(unittest.TestCase):
         self.turn("private", "private")
         with self.assertRaises(ValueError):
             self.cli("bind", actor=self.c)
-        self.cli("bind", "--replace", actor=self.c)
+        self.cli("bind", "--replace", "--future-only", actor=self.c)
         self.assertEqual(self.pull()["turns"][0]["request"]["text"], "eligible")
         self.assertEqual(self.pull(actor=self.a)["status"], "empty")
         with self.assertRaises(ValueError):
@@ -314,8 +362,8 @@ class PairTests(unittest.TestCase):
         self.turn("second", "ok2")
         self.page()
         self.turn("third", "ok3")
-        self.assertEqual(self.pull(actor=self.a)["turns"][0]["request"]["text"], "second")
-        self.assertEqual(self.pull(actor=self.a)["turns"][0]["request"]["text"], "third")
+        self.assertEqual([g["request"]["text"] for g in self.pull(actor=self.a)["turns"]], ["second", "third"])
+        self.assertEqual(self.pull(actor=self.a)["status"], "empty")
         self.page(truncate=1)
         self.assertTrue(self.pull(actor=self.a)["superseded"])
 
@@ -411,47 +459,6 @@ class PairTests(unittest.TestCase):
             results.append(json.loads(stdout)["status"])
         self.assertEqual(sorted(results), ["empty"]*3 + ["ok"])
 
-    def test_memory_is_optional_explicit_and_compares_versions(self):
-        self.link()
-        mem = ("project", "memory")
-        self.assertEqual(self.cli(*mem)["status"], "absent")
-        self.cli(*mem, "--append", body="first")
-        self.assertFalse((self.base / "memory").exists())
-        self.cli(*mem, "--append", "--apply", body="first")
-        v = self.cli(*mem)["version"]
-        out = self.pull()
-        self.assertEqual(out["memory_changed"], v)
-        self.assertNotIn("first", str(out))
-        self.assertNotIn("memory_changed", self.pull())
-        self.assertEqual(self.pull(actor=self.a)["memory_changed"], v)
-        self.cli(*mem, "--append", "--apply", body="second")
-        with self.assertRaises(ValueError):
-            self.cli(*mem, "--replace", v, "--apply", body="stale")
-        r = self.cli(*mem, "--term", "second")
-        self.assertEqual(r["text"], "second")
-        self.cli(*mem, "--replace", r["version"], "--apply", body="latest")
-        self.assertEqual(self.cli(*mem)["text"], "latest")
-        self.assertEqual(self.cli(*mem, "--scope", "preferences")["status"], "absent")
-        with self.assertRaises(ValueError):
-            self.cli(*mem, "--append", "--apply", body="password=example-value")
-
-    def test_native_summary_needs_a_separate_full_grant(self):
-        self.link()
-        mdb = self.cdb.with_name("memories_1.sqlite")
-        sql(mdb, "CREATE TABLE stage1_outputs(thread_id, raw_memory, rollout_summary)")
-        sql(mdb, "INSERT INTO stage1_outputs VALUES(?,'remember','summary')", (self.sid,))
-        query = ("project", "memory", "--native", self.c)
-        with self.assertRaises(ValueError):
-            self.cli(*query)
-        profile = self.base / "config/sample.local.toml"
-        profile.write_text(profile.read_text().replace("include = []", f'include = ["{self.c}"]'))
-        self.assertEqual(self.cli(*query)["text"], "remember\n\nsummary")
-        self.assertTrue(self.cli("bind", "--remove", "codex")["history_including_future"])
-        self.assertIn("remember", self.cli(*query)["text"])
-        profile.write_text(profile.read_text().replace(f'include = ["{self.c}"]', "include = []"))
-        with self.assertRaises(ValueError):
-            self.cli(*query)
-
     def test_status_observes_lifecycle_and_does_not_claim_liveness(self):
         self.link()
         result = self.cli("status")
@@ -492,17 +499,6 @@ class PairTests(unittest.TestCase):
                 self.cli("bind", actor=self.a)
         self.assertFalse(self.state.exists())
 
-    def test_summary_must_not_cross_an_intermediate_workspace_change(self):
-        profile = self.base / "config/sample.local.toml"
-        profile.write_text(profile.read_text().replace("include = []", f'include = ["{self.c}"]'))
-        mdb = self.cdb.with_name("memories_1.sqlite")
-        sql(mdb, "CREATE TABLE stage1_outputs(thread_id, raw_memory, rollout_summary)")
-        sql(mdb, "INSERT INTO stage1_outputs VALUES(?,'fixture','summary')", (self.sid,))
-        self.cx("turn_context", cwd=str(self.home / "another-workspace"))
-        self.cx("turn_context", cwd=str(self.home))
-        with self.assertRaisesRegex(ValueError, "工作区"):
-            self.cli("project", "memory", "--native", self.c)
-
     def test_single_concurrent_append_retries_without_duplicate_delivery(self):
         from ai_bridge import turns
         self.link()
@@ -513,7 +509,7 @@ class PairTests(unittest.TestCase):
 
         def concurrent(fd, *args):
             nonlocal appended
-            if fd.tell() and not appended:
+            if Path(fd.name) == self.apath and fd.tell() and not appended:
                 appended = True
                 self.ag("reply", "later")
             return read(fd, *args)
@@ -534,15 +530,95 @@ class PairTests(unittest.TestCase):
 
     def test_damaged_optional_files_do_not_disable_a_handoff(self):
         self.link("--include-current")
-        memory = self.base / "memory/projects/sample/memory.md"
-        memory.parent.mkdir(parents=True, mode=0o700)
-        memory.write_text("sensitive")
-        memory.chmod(0o644)
         (self.state.parent / "index.sqlite3").write_bytes(b"damaged")
         result = self.pull()
         self.assertEqual(result["status"], "ok")
-        self.assertIn("memory_hint", result)
-        self.assertNotIn("sensitive", str(result))
+        self.assertEqual(self.pull()["status"], "empty")
+
+    def test_legacy_memory_binding_loads_read_only_and_retires_on_save(self):
+        self.link()
+        self.ag("question", "after-legacy")
+        self.ag("reply", "delivered-ok")
+        before = json.loads(self.state.read_bytes())
+        legacy = json.loads(self.state.read_bytes())
+        legacy["seen"] = {"codex": "a" * 24, "antigravity": "b" * 24}
+        legacy["included"] = {"codex": "a" * 24}
+        legacy["compact"] = {"codex": "c" * 64, "antigravity": [0, 10, 1, "deadbeef"]}
+        for end in legacy["ends"].values():
+            end["memory"] = True
+        self.state.write_text(json.dumps(legacy))
+        raw = self.state.read_bytes()
+        status = self.cli("status")
+        self.assertTrue(status["ready"])
+        self.assertNotIn("memory", status["bindings"]["codex"])
+        self.assertEqual(self.state.read_bytes(), raw)
+        out = self.pull()
+        self.assertEqual(out["status"], "ok")
+        self.assertEqual(out["turns"][0]["answers"][0]["text"], "delivered-ok")
+        saved = json.loads(self.state.read_bytes())
+        for retired in ("seen", "included", "compact"):
+            self.assertNotIn(retired, saved)
+        for end in saved["ends"].values():
+            self.assertNotIn("memory", end)
+        # Legacy read.note field is also tolerated and retired cleanly.
+        saved["read"]["antigravity"]["note"] = "a" * 24
+        self.state.write_text(json.dumps(saved))
+        self.assertEqual(self.cli("recover", "last", actor=self.c)["status"], "ok")
+        # Removed CLI memory subcommand and flags exit with parser error (code 2).
+        for argv in (["-p", "sample", "project", "memory"],
+                     ["-p", "sample", "bind", "--memory"],
+                     ["-p", "sample", "bind", "--no-memory"],
+                     ["-p", "sample", "recover", "memory"]):
+            proc = subprocess.run([BIN, *argv], cwd=self.home,
+                                  env=os.environ | {"HOME": str(self.home)},
+                                  text=True, capture_output=True)
+            self.assertEqual(proc.returncode, 2, argv)
+
+    def test_legacy_cursor_note_pending_offer_settles_without_duplicate_delivery(self):
+        from ai_bridge import delivery
+        self.link()
+        self.ag("question", "first-q")
+        self.ag("reply", "first-a")
+        self.assertEqual(self.pull()["status"], "ok")
+        self.ag("question", "second-q")
+        self.ag("reply", "second-a")
+
+        # Build the post-second-turn cursor using a throwaway copy, then inject a
+        # pre-retirement read["antigravity"]["note"] and a matching sealed offer.
+        pre_state = json.loads(self.state.read_bytes())
+        self.assertEqual(self.pull()["turns"][0]["answers"][0]["text"], "second-a")
+        next_cursor = json.loads(self.state.read_bytes())["read"]["antigravity"]
+        next_cursor["note"] = "b" * 24
+
+        pre_state["read"]["antigravity"]["note"] = "a" * 24
+        self.state.write_text(json.dumps(pre_state))
+        project = scope.named(self.base / "config", self.base / "config" / "sample.local.toml")
+        pair_for_base = binding.Pair(project)
+        # Preserve legacy note when computing the pre-upgrade base hash.
+        pair_for_base.read["antigravity"]["note"] = "a" * 24
+        offer = {
+            "base": delivery._base(pair_for_base, "codex", "antigravity"),
+            "anchor": pre_state["ends"]["codex"]["start"],
+            "cursor": next_cursor,
+            "turn": "legacy-turn",
+            "user": "legacy-user",
+            "receipt": "abcd1234",
+        }
+        offer["seal"] = delivery._seal(offer)
+        pre_state["offers"] = {"codex": offer}
+        self.state.write_text(json.dumps(pre_state))
+
+        pair = binding.Pair(project)
+        self.assertEqual(pair.read["antigravity"].get("note"), "a" * 24)
+        src = pair.verified("codex", self.sid)
+        with patch.object(delivery, "_complete", return_value=True):
+            delivery.settle(pair, src)
+        pair.save()
+
+        settled = json.loads(self.state.read_bytes())
+        self.assertFalse(settled.get("offers"))
+        self.assertNotIn("note", settled["read"]["antigravity"])
+        self.assertEqual(settled["read"]["antigravity"]["end"], next_cursor["end"])
         self.assertEqual(self.pull()["status"], "empty")
 
     def test_moved_runtime_state_cannot_end_up_next_to_source(self):
@@ -621,10 +697,10 @@ class PairTests(unittest.TestCase):
         self.cli("bind", "--remove", "antigravity")
         self.ag("question", "private")
         self.ag("reply", "never deliver")
-        self.cli("bind", actor=self.a)
+        self.cli("bind", "--future-only", actor=self.a)
         self.codex()
         self.turn("open", "second conversation")
-        self.cli("bind", "--replace", actor=self.c)
+        self.cli("bind", "--replace", "--future-only", actor=self.c)
         self.assertEqual(self.pull()["status"], "empty")
         self.ag("question", "authorized")
         self.ag("reply", "ok")
@@ -637,25 +713,21 @@ class PairTests(unittest.TestCase):
         self.ag("question", "long")
         for n in range(32):
             self.ag("reply", "x" + str(n))
-        seen = []
-        for _ in range(4):
-            result = self.pull()
-            if not result["turns"]:
-                break
-            row, = result["turns"]
-            seen.extend(v["text"] for v in row["answers"])
-            self.assertEqual(bool(result.get("more")), len(seen)<32)
+        rows = self.pull()["turns"]
+        self.assertEqual([t.get("continuation", False) for t in rows], [False, True, True, True])
+        seen = [v["text"] for row in rows for v in row["answers"]]
+        self.assertEqual(self.pull()["status"], "empty")
         self.assertEqual(seen, [f"x{i}" for i in range(32)])
 
     def test_full_budget_keeps_substance_and_latest_even_when_truncated(self):
         self.link()
         self.ag("question", "q"*500)
-        for n in (5305, 2129, 145):
+        for n in (15305, 9129, 145):
             self.ag("reply", "a"*n)
         row, = self.pull()["turns"]
-        sizes = [len(a["text"]) for a in row["answers"]]
-        self.assertEqual(len(row["request"]["text"]), 300)
-        self.assertEqual(sum(sizes), 3072-300)
+        sizes = [len(a["text"]) + len(a.get("tail", "")) for a in row["answers"]]
+        self.assertEqual(len(row["request"]["text"]), 500)
+        self.assertEqual(sum(sizes), 12288-500)
         self.assertGreater(sizes[0], 2000)
         self.assertGreaterEqual(sizes[1], 80)
         self.assertEqual(sizes[2], 145)
@@ -664,8 +736,9 @@ class PairTests(unittest.TestCase):
         self.ag("reply", "a"*4200)
         self.ag("question", "after")
         self.ag("reply", "b"*2200)
-        self.assertTrue(self.pull("--turns", "3")["more"])
-        self.assertEqual(self.pull()["turns"][0]["request"]["text"], "after")
+        rows = self.pull("--turns", "3")["turns"]
+        self.assertEqual([t["request"]["text"] for t in rows], ["next", "after"])
+        self.assertEqual([t["answers"] for t in rows], [[{"text": "a"*4200}], [{"text": "b"*2200}]])
 
     def test_ag_incomplete_payload_and_hidden_fields_are_explicit(self):
         self.link()
@@ -748,7 +821,7 @@ class RedactionTests(unittest.TestCase):
         from ai_bridge.privacy import visible_text
         for form in ("token=placeholder-value", "password: 'placeholder value'", "--api-key placeholder",
                      "Authorization: Bearer placeholder", "cookie: auth=placeholder; user=username",
-                     "https://name:placeholder@example.invalid", "api_key=\"placeholder\""):
+                     "https://" + "name:placeholder@" + "example.invalid", "api_key=\"placeholder\""):
             text = visible_text("keep\n" + form + "\nend")
             self.assertNotIn("placeholder", text)
             self.assertIn("[REDACTED]", text)

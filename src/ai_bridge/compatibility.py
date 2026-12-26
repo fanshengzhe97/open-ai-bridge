@@ -5,7 +5,7 @@ import json
 import sqlite3
 
 from . import index
-from .adapters import pages
+from .adapters import antigravity, answer_shape, pages
 from .adapters.snapshot import IncompatibleLayout, check_metadata, metadata_copy
 from .scope import READERS, key
 
@@ -79,7 +79,7 @@ def validate(path, db, *, action="doctor", changed=None):
     provider = _PROVIDERS.get(path.name)
     if provider is None:
         return
-    metadata_only = action in ("find", "candidates", "status")
+    metadata_only = action in ("find", "candidates", "inventory", "status")
     # The routing dictionary lasts only as long as the same verified copy.
     # Native replacement and WAL changes invalidate it together.
     slot = (_CACHE, provider, metadata_only)
@@ -140,38 +140,68 @@ def probe(project, provider):
     No native writes, existing index access, model calls or content in output.
     Empty/new, filtered, held, and unparseable streams must not imply success.
     """
+    for attempt in range(2):
+        try:
+            return _probe_once(project, provider)
+        except index._LogGrew:
+            # Drop all tentative counts and recheck scope and paging, just as sync does.
+            if attempt:
+                return {"status": "review", "reason": "active_append"}
+        except _ERRORS:
+            return {"status": "failed"}
+
+
+def _observe(stats, record, desktop):
+    """Inspect the wire shape before filtering. Never copy a role, text or client ID to the report."""
+    if desktop:
+        kind = record.get("type")
+        if kind == "CHECKPOINT" and record.get("status") not in ("RUNNING", "CANCELED", "ERROR"):
+            stats["compactions" if antigravity.compaction(record) else "unknown_checkpoints"] += 1
+    else:
+        payload = record.get("payload")
+        if (record.get("type") == "compacted" or record.get("type") == "event_msg"
+                and isinstance(payload, dict) and payload.get("type") == "context_compacted"):
+            stats["compactions" if isinstance(payload, dict) else "unknown_checkpoints"] += 1
+    known = answer_shape(record, desktop)
+    if known is not None:
+        stats["native_answers" if known else "unknown_answers"] += 1
+
+
+def _probe_once(project, provider):
     report = dict(sessions=0, visible=0, empty=0, malformed=0, pending=0,
                   filtered=0, oversize=0, workspace_conflicts=0, legacy_rollbacks=0,
-                  desktop_rewinds=0, unverified_steps=0)
+                  desktop_rewinds=0, unverified_steps=0, native_answers=0,
+                  unknown_answers=0, compactions=0, unknown_checkpoints=0)
     seen = set()
-    try:
-        with closing(sqlite3.connect(":memory:")) as db:
-            db.row_factory = sqlite3.Row
-            db.execute("PRAGMA temp_store=MEMORY")
-            db.executescript(index._SCHEMA)
-            for src in project.sources(provider):
-                if src.path.suffix != ".jsonl":
-                    continue
-                identity = key(src)
-                if identity in seen:
-                    return {"status": "ambiguous"}
-                seen.add(identity)
-                stats = index._counters()
-                index._import_thread(db, project, src, {}, stats)
-                count, conflicts, rollbacks, uncertain = index._totals(db)
-                report["sessions"] += 1
-                report["visible"] += count
-                report["empty"] += int(not count)
-                report["workspace_conflicts"] += conflicts
-                report["legacy_rollbacks"] += rollbacks
-                report["unverified_steps"] += uncertain
-                for name in ("malformed", "pending", "filtered", "oversize", "desktop_rewinds"):
-                    report[name] += stats[name]
-                db.rollback()
-        if any(s.startswith(provider + "@") and s not in seen for s in project.selected):
-            return {"status": "missing_source"}
-        flags = ("empty", "malformed", "oversize", "pending", "workspace_conflicts", "legacy_rollbacks")
-        status = "review" if any(report[k] for k in flags) else "ok"
-        return dict(report, status=status if seen else "empty")
-    except _ERRORS:
-        return {"status": "failed"}
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA temp_store=MEMORY")
+        db.executescript(index._SCHEMA)
+        for src in project.sources(provider):
+            if src.path.suffix != ".jsonl":
+                continue
+            identity = key(src)
+            if identity in seen:
+                return {"status": "ambiguous"}
+            seen.add(identity)
+            stats = index._counters()
+            stats.update(_observe=_observe, native_answers=0, unknown_answers=0, compactions=0,
+                         unknown_checkpoints=0)
+            index._import_thread(db, project, src, {}, stats)
+            count, conflicts, rollbacks, uncertain = index._totals(db)
+            report["sessions"] += 1
+            report["visible"] += count
+            report["empty"] += int(not count)
+            report["workspace_conflicts"] += conflicts
+            report["legacy_rollbacks"] += rollbacks
+            report["unverified_steps"] += uncertain
+            for name in ("malformed", "pending", "filtered", "oversize", "desktop_rewinds",
+                         "native_answers", "unknown_answers", "compactions", "unknown_checkpoints"):
+                report[name] += stats[name]
+            db.rollback()
+    if any(s.startswith(provider + "@") and s not in seen for s in project.selected):
+        return {"status": "missing_source"}
+    flags = ("empty", "malformed", "oversize", "pending", "workspace_conflicts", "legacy_rollbacks",
+             "unverified_steps", "unknown_answers", "unknown_checkpoints")
+    status = "review" if any(report[k] for k in flags) else "ok"
+    return dict(report, status=status if seen else "empty")

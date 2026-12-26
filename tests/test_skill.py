@@ -1,10 +1,13 @@
 from pathlib import Path
 import json
+import os
+import sys
 from tempfile import TemporaryDirectory
+import tomllib
 import unittest
 from unittest.mock import patch
 
-from scripts.skill import manage
+from scripts.skill import manage, manage_all, rollback_skill_snapshots
 from ai_bridge.scope import here
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -14,7 +17,7 @@ class TestSkill(unittest.TestCase):
     def setUp(self):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.home = Path(temp.name)
+        self.home = Path(temp.name).resolve()
         self.repo = self.home / 'bridge'
         self.repo.mkdir(mode=0o700, parents=True)
         self.source = self.repo / 'skills/ai-bridge/SKILL.md'
@@ -59,7 +62,6 @@ wsl="{self.home}"
         return entries
 
     def test_codex_scanner_sees_a_regular_skill_file_after_upgrade(self):
-        import os
         codex, ag = self.legacy()
         ag_inode = (ag / "SKILL.md").lstat().st_ino
         def discover():
@@ -138,9 +140,13 @@ wsl="{self.home}"
         self.assertEqual(set(manage(self.home, "disable", self.source).values()), {"absent"})
         self.assertFalse(codex.is_symlink())
 
-    def test_registered_directory_only(self):
+    def test_registered_tree_only(self):
         self.assertEqual(here(self.repo,self.workspace).name,"test")
-        for p in (self.home, self.home/"project-other", self.workspace/"subdir"):
+        child = self.workspace / "subdir"
+        child.mkdir()
+        (child / "fake.local.toml").write_bytes(self.config.read_bytes())
+        self.assertEqual(here(self.repo, child).name, "test")
+        for p in (self.home, self.home/"project-other"):
             p.mkdir(exist_ok=True)
             (p/"fake.local.toml").write_bytes(self.config.read_bytes())
             with self.assertRaises(ValueError):
@@ -170,7 +176,6 @@ wsl="{self.home}"
     def test_two_user_skills_without_changing_real_home(self):
         import shutil
         import subprocess
-        import os
         test_repo = self.home / ".ai-shared/nonstandard checkout"
         for folder in ["src/ai_bridge", "skills/ai-bridge"]:
             shutil.copytree(ROOT / folder, test_repo / folder)
@@ -196,13 +201,25 @@ wsl="{self.home}"
         before=cx.read_bytes(),ag.read_bytes()
         env={**os.environ,"HOME":str(home),"AI_BRIDGE_HOME":""}
         def install(action):
-            return json.loads(subprocess.check_output(["python3",test_repo/"scripts/skill.py",action],
+            return json.loads(subprocess.check_output([sys.executable,test_repo/"scripts/skill.py",action],
                 env=env,cwd=self.workspace))
         self.assertEqual(set(install("enable").values()),{"enabled"})
-        command = self.source.read_text().split("```bash\n")[1].splitlines()[0]
+        command = self.source.read_text().split("```bash\n")[1].split("```")[0].strip()
         version = subprocess.check_output(["bash", "-c", command.removesuffix("resume") + "--version"],
                                           cwd=self.workspace, env=env, text=True)
-        self.assertEqual(version.strip(), "1.1.0")
+        self.assertEqual(version.strip(), tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"])
+        # Each entry works even when the other client isn't installed.
+        for missing, identity in ((".codex/skills", "ANTIGRAVITY_CONVERSATION_ID"),
+                                  (".gemini/config/skills", "CODEX_THREAD_ID")):
+            entry = home/missing/"ai-bridge"
+            parked = entry.rename(entry.with_name("parked"))
+            try:
+                result = subprocess.check_output(["bash", "-eu", "-c", command.removesuffix("resume") + "--version"],
+                                                 cwd=self.workspace, text=True,
+                                                 env={"HOME": str(home), "PATH": env["PATH"], identity: "test"})
+                self.assertEqual(result, version)
+            finally:
+                parked.rename(entry)
         for client,dest,expected in [
             ("codex",".codex/skills","实验甲"),("antigravity",".gemini/config/skills","实验丙")]:
             self.assertEqual((home/dest/"ai-bridge/SKILL.md").read_bytes(),self.source.read_bytes())
@@ -212,3 +229,95 @@ wsl="{self.home}"
         self.assertEqual((cx.read_bytes(),ag.read_bytes()),before)
         self.assertEqual(set(install("disable").values()),{"absent"})
         self.assertFalse((home/".codex/skills/ai-bridge").exists())
+
+    def test_client_scoped_enable_status_and_disable(self):
+        st_cx = manage(self.home, "enable", self.source, client="codex")
+        self.assertEqual(st_cx, {"codex": "enabled"})
+        self.assertTrue((self.home / ".codex/skills/ai-bridge").is_symlink())
+        self.assertFalse((self.home / ".gemini/config/skills/ai-bridge").exists())
+        self.assertEqual(manage(self.home, "status", self.source, client="antigravity"), {"antigravity": "absent"})
+        self.assertEqual(manage(self.home, "disable", self.source, client="codex"), {"codex": "absent"})
+        self.assertFalse((self.home / ".codex/skills/ai-bridge").exists())
+
+    def test_dispatch_only_requires_source_and_snapshots_only_new_dispatch(self):
+        with self.assertRaises(ValueError):
+            manage_all(self.home, "enable", repo=self.repo, skill="codex-dispatch")
+        with self.assertRaises(ValueError):
+            manage_all(self.home, "status", repo=self.repo, skill="codex-dispatch", client="codex")
+        self.assertFalse((self.home / ".gemini").exists())
+        source = self.repo / "skills/codex-dispatch/SKILL.md"
+        source.parent.mkdir(parents=True)
+        source.write_bytes((ROOT / "skills/codex-dispatch/SKILL.md").read_bytes())
+        bridge = self.home / ".gemini/config/skills/ai-bridge/SKILL.md"
+        manage_all(self.home, "enable", repo=self.repo, skill="ai-bridge")
+        inode = bridge.lstat().st_ino
+        snapshots = self.home / "snapshots"
+        snapshots.mkdir(mode=0o700)
+        with patch.dict(os.environ, AI_BRIDGE_SKILL_SNAPSHOT_DIR=str(snapshots)):
+            state = manage_all(self.home, "enable", repo=self.repo, skill="codex-dispatch")
+        self.assertEqual(state, {"codex-dispatch": "enabled"})
+        self.assertEqual([p.name for p in snapshots.iterdir()], ["codex-dispatch.skill_snapshot.json"])
+        rollback_skill_snapshots(self.home, snapshots, repo=self.repo)
+        self.assertEqual(bridge.lstat().st_ino, inode)
+        self.assertFalse((bridge.parents[1] / "codex-dispatch").exists())
+
+    def test_bridge_rollback_preserves_a_redirected_skill_directory(self):
+        codex, _ = self.legacy()
+        snapshots = self.home / "snapshots"
+        snapshots.mkdir(mode=0o700)
+        with patch.dict(os.environ, AI_BRIDGE_SKILL_SNAPSHOT_DIR=str(snapshots)):
+            manage_all(self.home, "enable", repo=self.repo, client="codex", skill="ai-bridge")
+        self.assertTrue(codex.is_symlink())
+        codex.parent.rename(self.home / "original-skills")
+        other = self.home / "another-profile"
+        other.mkdir()
+        (other / "ai-bridge").symlink_to(self.source.parent, target_is_directory=True)
+        codex.parent.symlink_to(other, target_is_directory=True)
+        rollback_skill_snapshots(self.home, snapshots, repo=self.repo)
+        self.assertEqual((other / "ai-bridge").readlink(), self.source.parent)
+
+    def test_codex_dispatch_antigravity_only_atomic_preflight_and_broken_cleanup(self):
+        dispatch_src = self.repo / "skills/codex-dispatch/SKILL.md"
+        dispatch_src.parent.mkdir(parents=True)
+        dispatch_src.write_bytes((ROOT / "skills/codex-dispatch/SKILL.md").read_bytes())
+        dispatch_src.chmod(0o644)
+
+        # 1. --client codex omits codex-dispatch completely
+        st_cx = manage_all(self.home, "enable", client="codex", repo=self.repo)
+        self.assertEqual(st_cx, {"codex": "enabled"})
+        self.assertFalse((self.home / ".codex/skills/codex-dispatch").exists())
+        self.assertFalse((self.home / ".gemini/config/skills/codex-dispatch").exists())
+        self.assertEqual(manage_all(self.home, "disable", client="codex", repo=self.repo), {"codex": "absent"})
+
+        # 2. Conflict on codex-dispatch fails preflight atomically before touching ai-bridge
+        conflict = self.home / ".gemini/config/skills/codex-dispatch/SKILL.md"
+        conflict.parent.mkdir(parents=True, mode=0o700)
+        conflict.write_text("custom local skill")
+        with self.assertRaises(ValueError):
+            manage_all(self.home, "enable", repo=self.repo)
+        self.assertFalse((self.home / ".codex/skills/ai-bridge").exists())
+        self.assertFalse((self.home / ".gemini/config/skills/ai-bridge").exists())
+        self.assertEqual(conflict.read_text(), "custom local skill")
+        conflict.unlink()
+        conflict.parent.rmdir()
+
+        # 3. Full enable links codex-dispatch ONLY on Antigravity, never Codex
+        st_all = manage_all(self.home, "enable", repo=self.repo)
+        self.assertEqual(st_all, {"codex": "enabled", "antigravity": "enabled", "codex-dispatch": "enabled"})
+        self.assertTrue((self.home / ".gemini/config/skills/codex-dispatch/SKILL.md").samefile(dispatch_src))
+        self.assertFalse((self.home / ".codex/skills/codex-dispatch").exists())
+        self.assertFalse((self.home / ".codex/skills/codex-dispatch").is_symlink())
+        self.assertEqual(manage(self.home, "status", dispatch_src, client="codex", skill_name="codex-dispatch"), {})
+
+        # 4. --client antigravity scopes to antigravity ai-bridge + codex-dispatch
+        st_ag = manage_all(self.home, "status", client="antigravity", repo=self.repo)
+        self.assertEqual(st_ag, {"antigravity": "enabled", "codex-dispatch": "enabled"})
+
+        # 5. Broken codex-dispatch link is reported as broken and cleaned up by disable
+        dispatch_src.unlink()
+        dispatch_src.parent.rmdir()
+        st_broken = manage_all(self.home, "status", client="antigravity", repo=self.repo)
+        self.assertEqual(st_broken, {"antigravity": "enabled", "codex-dispatch": "broken"})
+        st_off = manage_all(self.home, "disable", repo=self.repo)
+        self.assertEqual(st_off, {"codex": "absent", "antigravity": "absent"})
+        self.assertFalse((self.home / ".gemini/config/skills/codex-dispatch").exists())

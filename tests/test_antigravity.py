@@ -26,7 +26,7 @@ class ParseTest(unittest.TestCase):
             {"source": "SYSTEM"}, {"type": "GENERIC"}, {"source": "USER_EXPLICIT"},
             {"status": "RUNNING"}, {"status": "ERROR"}, {"status": "CANCELED"},
             {"error": "bad"}, {"tool_calls": [{}]}, {"truncated_fields": ["content"]},
-            {"content": "<thinking>private</thinking>reply"}, {"content": "x [truncated]"},
+            {"content": "<thinking>private</thinking>reply"}, {"content": "[truncated]"},
             {"content": "  "}, {"content": ["text"]}, {"content": None},
         ):
             with self.subTest(bad=bad):
@@ -119,7 +119,7 @@ class DiscoveryTest(unittest.TestCase):
         db = self.database_wal()
         db.execute("INSERT INTO conversation_summaries VALUES(?,?,?)", ("root", '["/path"]', ""))
         db.commit()
-        states = [{self.database: (size,)} for size in range(4)]
+        states = [{self.database: (0, 0, size, 0, 0)} for size in range(6)]
         with patch("ai_bridge.adapters.snapshot._snapshot", side_effect=states):
             self.assertEqual(next(discover(self.home, "wsl")).workspace, "")
 

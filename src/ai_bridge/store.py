@@ -1,11 +1,20 @@
 """Shared checks and transactions for private AI Bridge databases."""
 from contextlib import closing, contextmanager
+import json
 import os
 from pathlib import Path
 import sqlite3
 from stat import S_IMODE, S_ISREG
 
 from .scope import private_dir
+
+
+def json_line(result):
+    """Use the same single-line representation for byte limits and CLI output."""
+    line = json.dumps(result, ensure_ascii=False, separators=(",", ":"))
+    for char in "\x85\u2028\u2029":
+        line = line.replace(char, "\\u%04x" % ord(char))
+    return line
 
 
 def _present(path: Path) -> bool:
@@ -98,9 +107,11 @@ def read_private(path, *, limit=256*1024):
     return path.read_bytes()
 
 
-def atomic_write(path, body, previous):
+def atomic_write(path, body, previous, *, limit=256*1024):
     """Call under the registry lock. Never replace an unseen external edit."""
     from tempfile import NamedTemporaryFile
+    if limit is not None and len(body) > limit:
+        raise ValueError("私有文件过大，未写入")
     private_dir(path.parent)
     with NamedTemporaryFile(dir=path.parent, delete=False) as file:
         tmp = Path(file.name)

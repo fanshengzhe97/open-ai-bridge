@@ -83,6 +83,39 @@ class BookmarkTests(TestCase):
         self.command("bookmark", *refs, "--apply", folder=folder)
         return self.project(folder)
 
+    def test_external_receipts_are_not_bookmark_candidates(self):
+        from tests.test_bridge import AG_DELIVERY
+        self.rows = [step(0, AG_DELIVERY, type="SYSTEM_MESSAGE", source="SYSTEM"),
+                     step(1, f"agent receipt {self.alpha}"),
+                     step(2, "next", type="USER_INPUT", source="USER_EXPLICIT"),
+                     step(3, f"actual answer {self.alpha}")]
+        self.write()
+        self.assertEqual(len(self.refs()), 1)
+        self.rows.extend([step(2, "rewind", type="CHECKPOINT", source="SYSTEM"),
+                          step(4, f"another receipt {self.alpha}")])
+        self.write()
+        self.assertFalse(self.refs())
+
+    def test_approved_standalone_message_keeps_its_exact_grant_after_source_filter_upgrade(self):
+        from tests.test_bridge import AG_DELIVERY
+        self.rows = [step(0, AG_DELIVERY, type="SYSTEM_MESSAGE", source="SYSTEM"),
+                     step(1, f"chosen result {self.alpha}"),
+                     step(2, f"not selected {self.alpha}")]
+        self.write()
+        # Simulate a grant created before system deliveries were recognized.
+        with patch.object(bookmarks.antigravity, "request_origin", return_value=None):
+            selected, other = self.refs()
+            profile = self.grant(selected)
+        self.assertEqual(self.refs(), [selected])
+        self.assertEqual(len(index.search(profile, "chosen", refresh=True)["results"]), 1)
+        self.assertFalse(index.search(profile, "not selected")["results"])
+        with self.assertRaises(ValueError):
+            self.grant(other)
+        self.rows[1]["content"] = f"changed result {self.alpha}"
+        self.write()
+        self.assertFalse(self.refs())
+        self.assertFalse(index.search(profile, "chosen", refresh=True)["results"])
+
     def test_selected_messages_only_in_search_no_status_or_resume(self):
         original = self.log.read_bytes()
         first, second, other = self.refs()
@@ -113,7 +146,7 @@ class BookmarkTests(TestCase):
             with patch.object(bookmarks, "resolve", side_effect=AssertionError("touched bookmarks")):
                 self.assertFalse(index.search(owner, "proof", documents=True, refresh=True)["results"])
             self.assertFalse(index.search(owner, "future")["results"])
-            self.assertFalse(index.search(owner, "private")["results"])
+            self.assertFalse(index.search(owner, "private comment")["results"])
             self.assertFalse(index.search(owner, "proof", provider="codex")["results"])
         self.assertEqual(self.log.read_bytes(), original)
         self.assertEqual(len(index.search(p, "proof")["results"]), 2)
@@ -132,6 +165,62 @@ class BookmarkTests(TestCase):
         with self.assertRaises(ValueError):
             self.command("link", self.identity, "--apply", folder=self.beta)
         self.assertEqual(doctor.check(p, self.repo, self.home, probe=True)["bookmarks"]["verified"], 2)
+
+    def test_probe_distinguishes_temporarily_busy_offline_and_invalid(self):
+        p = self.grant(*self.refs()[:2])
+        def check():
+            return doctor.check(p, self.repo, self.home, probe=True)
+        self.assertEqual(check()["bookmarks"], dict(granted=2, verified=2))
+        self.assertEqual(index.sync(p)["bookmarks"], 2)
+        for status, idle in (("CASCADE_RUN_STATUS_RUNNING", 0), ("CASCADE_RUN_STATUS_IDLE", 1)):
+            self.update("UPDATE conversation_summaries SET status=?,not_fully_idle=?", (status, idle))
+            with patch.object(bookmarks, "records", side_effect=AssertionError):
+                out = check()
+                self.assertEqual(out["bookmarks"], dict(granted=2, verified=0, busy=2))
+                self.assertNotIn("inactive_bookmarks", out["errors"])
+                self.assertFalse(index.search(p, "proof")["results"])
+                self.assertEqual(index.sync(p)["busy_bookmarks"], 2)
+                self.assertEqual(index.search(p, "proof", refresh=True)["busy_bookmarks"], 2)
+                self.assertEqual(index.search(p, "proof")["unindexed_bookmarks"], 2)
+        self.update("UPDATE conversation_summaries SET status='UNKNOWN',not_fully_idle=0")
+        self.assertEqual(check()["bookmarks"], dict(granted=2, verified=0, unavailable=2))
+        self.assertIn("2 条历史引用暂不可用，涉及 1 个来源", check()["bookmark_notice"])
+        self.update("UPDATE conversation_summaries SET status='CASCADE_RUN_STATUS_IDLE'")
+        self.assertEqual(check()["bookmarks"]["verified"], 2)
+        self.update("UPDATE conversation_summaries SET killed=1")
+        self.assertEqual(check()["bookmarks"], dict(granted=2, verified=0, inactive=2))
+        self.update("UPDATE conversation_summaries SET killed=0")
+        self.log.unlink()
+        self.assertEqual(check()["bookmarks"], dict(granted=2, verified=0, unavailable=2))
+        self.state.unlink()
+        self.assertEqual(check()["bookmarks"]["unavailable"], 2)
+
+    def test_missing_chat_is_distinct_from_an_offline_catalog_and_recovers_only_after_verification(self):
+        p = self.grant(*self.refs()[:2])
+        def check():
+            return doctor.check(p, self.repo, self.home, probe=True)
+        original = self.profile(self.alpha).read_bytes()
+        old = index.search(p, "first", refresh=True)["results"][0]["expand_ref"]
+        self.update("UPDATE conversation_summaries SET conversation_id='other'")
+        self.assertEqual(check()["bookmarks"]["unavailable"], 2)
+        folder = self.log.parents[2]
+        moved = folder.rename(folder.with_name("detached"))
+        out = check()
+        self.assertEqual(out["status"], "review")
+        self.assertEqual(out["bookmarks"], dict(granted=2, verified=0, missing=2))
+        self.assertIn("2 条历史引用缺少原会话", out["bookmark_notice"])
+        self.assertFalse(index.search(p, "first")["results"])
+        with self.assertRaises(ValueError):
+            index.expand(p, old)
+        self.assertEqual(index.sync(p)["missing_bookmarks"], 2)
+        off = self.state.rename(self.state.with_suffix(".offline"))
+        self.assertIn("unavailable_bookmarks", check()["errors"])
+        off.rename(self.state)
+        moved.rename(folder)
+        self.update("UPDATE conversation_summaries SET conversation_id='mix'")
+        self.assertEqual(check()["bookmarks"], dict(granted=2, verified=2))
+        self.assertTrue(index.search(p, "first", refresh=True)["results"])
+        self.assertEqual(original, self.profile(self.alpha).read_bytes())
 
     def test_edits_revoke_cached_and_expanded_content_even_with_equal_size(self):
         p = self.grant(self.refs()[0])
